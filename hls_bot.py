@@ -291,51 +291,112 @@ def sniff_m3u8_with_browser(
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
                     "--disable-extensions",
+                    "--disable-blink-features=AutomationControlled",
                     "--mute-audio",
                     "--renderer-process-limit=1",
                     "--js-flags=--max-old-space-size=256",
                 ],
             )
             try:
+                mobile_ua = (
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/128.0.0.0 Mobile Safari/537.36"
+                )
                 context = browser.new_context(
-                    user_agent=base_headers.get("User-Agent"),
-                    viewport={"width": 1280, "height": 720},
+                    user_agent=mobile_ua,
+                    viewport={"width": 390, "height": 844},
+                    is_mobile=True,
+                    has_touch=True,
+                    ignore_https_errors=True,
+                )
+                # Mask headless automation flag so video APIs don't block the player
+                context.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
                 page = context.new_page()
 
+                # Block heavy images/fonts to save RAM on Render Free tier and load 3x faster
+                def handle_route(route) -> None:
+                    if route.request.resource_type in ("image", "font"):
+                        route.abort()
+                    else:
+                        route.continue_()
+
+                page.route("**/*", handle_route)
+
                 def on_request(request) -> None:
                     req_url = request.url
-                    if ".m3u8" in req_url.lower():
+                    low = req_url.lower()
+                    if ".m3u8" in low or ".mp4" in low:
                         record_candidate(req_url, request.headers)
 
                 def on_response(response) -> None:
                     resp_url = response.url
                     ctype = (response.headers.get("content-type") or "").lower()
-                    if ".m3u8" in resp_url.lower() or "mpegurl" in ctype:
+                    if (
+                        ".m3u8" in resp_url.lower()
+                        or "mpegurl" in ctype
+                        or "video/mp4" in ctype
+                    ):
                         record_candidate(resp_url, response.request.headers)
+                        return
+
+                    # Inspect SPA JSON/text API payloads where stream URLs are returned
+                    if not captured_urls and ("json" in ctype or "text/plain" in ctype):
+                        try:
+                            body = response.text().replace("\\/", "/").replace("&amp;", "&")
+                            if ".m3u8" in body.lower() or ".mp4" in body.lower():
+                                matches = re.findall(
+                                    r"""(https?://[^\s"'<>\\]+\.(?:m3u8|mp4)[^\s"'<>\\]*)""",
+                                    body,
+                                    re.IGNORECASE,
+                                )
+                                for m in matches:
+                                    record_candidate(m, response.request.headers)
+                        except Exception:
+                            pass
 
                 page.on("request", on_request)
                 page.on("response", on_response)
 
-                page.goto(page_url, wait_until="domcontentloaded", timeout=20000)
+                page.goto(page_url, wait_until="domcontentloaded", timeout=25000)
 
-                # Trigger playback on any <video> elements so lazy-loaded players request their .m3u8
-                try:
-                    page.evaluate(
-                        """() => {
-                            document.querySelectorAll('video').forEach(v => {
-                                v.muted = true;
-                                v.play().catch(() => {});
-                            });
-                        }"""
-                    )
-                except Exception:
-                    pass
-
-                # Poll briefly (up to 7s) and exit immediately once a manifest is intercepted
-                for _ in range(14):
+                # Poll up to 12s while continuously dismissing late-mounting React 18+ overlays
+                for step in range(24):
                     if captured_urls:
                         break
+
+                    if step % 3 == 0:
+                        try:
+                            dom_srcs = page.evaluate(
+                                """() => {
+                                    const allowRe = /(enter|18\\+|over 18|continue|accept|agree|confirm|yes|watch|play)/i;
+                                    const blockRe = /(login|log in|sign in|sign up|register|exit|leave)/i;
+                                    document.querySelectorAll('button, a, [role="button"], div[class*="age"], div[class*="modal"] button').forEach(el => {
+                                        const txt = (el.innerText || el.textContent || '').trim();
+                                        if (txt && txt.length <= 40 && allowRe.test(txt) && !blockRe.test(txt)) {
+                                            el.click();
+                                        }
+                                    });
+                                    const found = [];
+                                    document.querySelectorAll('video, source').forEach(el => {
+                                        const s = el.currentSrc || el.src || el.getAttribute('src');
+                                        if (s && s.startsWith('http')) found.push(s);
+                                        if (el.tagName === 'VIDEO') {
+                                            el.muted = true;
+                                            el.play().catch(() => {});
+                                        }
+                                    });
+                                    return found;
+                                }"""
+                            )
+                            for src_url in dom_srcs or []:
+                                record_candidate(src_url, {"User-Agent": mobile_ua})
+                            page.mouse.click(195, 422)
+                        except Exception:
+                            pass
+
                     page.wait_for_timeout(500)
             finally:
                 browser.close()
@@ -453,7 +514,7 @@ def download_hls_sync(
     if downloaded_file is None:
         if not is_direct_hls:
             raise RuntimeError(
-                "Could not detect a public `.m3u8` stream on that page (it may require login, geo-access, or DRM protection)."
+                "Could not detect a public `.m3u8` stream on that page. Make sure you send a direct video/post link (not a profile page) and that it doesn't require login or DRM."
             )
 
         if progress_callback:
