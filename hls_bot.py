@@ -412,6 +412,11 @@ def download_hls_sync(
             f for f in work_dir.iterdir()
             if f.is_file() and f.stem == "stream" and f.stat().st_size > 0
         ]
+        if candidates:
+            downloaded_file = candidates[0]
+    except Exception as ydl_err:
+        logger.info(f"Direct yt-dlp attempt finished without file ({ydl_err}), trying .m3u8 detection...")
+
     # Step 2: If a webpage URL was sent, scan HTML/JSON first, then headless browser network traffic
     if downloaded_file is None and not is_direct_hls:
         if progress_callback:
