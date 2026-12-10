@@ -10,12 +10,22 @@ import ipaddress
 import threading
 import subprocess
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Optional, Tuple, List, Dict, Any
 
+import httpx
 import imageio_ffmpeg
 import yt_dlp
+
+# Store Playwright's Chromium binary inside the virtual environment so Render keeps it at runtime
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "0")
+try:
+    from playwright.sync_api import sync_playwright
+    PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+    PLAYWRIGHT_AVAILABLE = False
+
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, RetryAfter, InvalidToken
@@ -200,6 +210,154 @@ def split_large_mp4(mp4_path: Path, max_bytes: int) -> List[Path]:
     return parts if parts else [mp4_path]
 
 
+def sniff_m3u8_from_page(page_url: str, headers: Dict[str, str]) -> Optional[str]:
+    """
+    Fetches a webpage and scans HTML/inline JSON payloads for hidden .m3u8 playlist URLs.
+    """
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=headers) as client:
+            resp = client.get(page_url)
+            if resp.status_code >= 400:
+                return None
+            # Unescape JSON-encoded slashes (e.g., https:\/\/cdn.example.com\/master.m3u8)
+            body = resp.text.replace("\\/", "/").replace("&amp;", "&")
+    except Exception as e:
+        logger.warning(f"Page sniff request failed for {page_url}: {e}")
+        return None
+
+    matches = re.findall(r"""(https?://[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*)""", body, re.IGNORECASE)
+    if not matches:
+        # Also check relative .m3u8 paths inside script tags
+        rel_matches = re.findall(r"""["'](/[^"'<>\\]+\.m3u8[^"'<>\\]*)["']""", body, re.IGNORECASE)
+        matches = [urljoin(page_url, rel) for rel in rel_matches]
+
+    valid_urls: List[str] = []
+    for candidate in dict.fromkeys(matches):
+        ok, _ = validate_stream_url(candidate)
+        if ok:
+            valid_urls.append(candidate)
+
+    if not valid_urls:
+        return None
+
+    # Prefer master/playlist manifests over individual quality variants
+    for preferred in ("master.m3u8", "playlist.m3u8", "index.m3u8"):
+        for u in valid_urls:
+            if preferred in u.lower():
+                return u
+
+    return valid_urls[0]
+
+
+def sniff_m3u8_with_browser(
+    page_url: str,
+    base_headers: Dict[str, str],
+) -> Tuple[Optional[str], Dict[str, str]]:
+    """
+    Opens a JavaScript-rendered webpage in headless Chromium and intercepts live
+    network requests/responses to detect .m3u8 stream manifests automatically.
+    """
+    if not PLAYWRIGHT_AVAILABLE:
+        return None, base_headers
+
+    captured_urls: List[str] = []
+    captured_headers: Dict[str, str] = dict(base_headers)
+
+    def record_candidate(candidate_url: str, req_headers: Optional[Dict[str, str]] = None) -> None:
+        clean_url = candidate_url.strip()
+        if not clean_url or clean_url in captured_urls:
+            return
+        ok, _ = validate_stream_url(clean_url)
+        if not ok:
+            return
+        captured_urls.append(clean_url)
+        if req_headers:
+            for h_key, h_val in req_headers.items():
+                low = h_key.lower()
+                if low == "referer" and h_val:
+                    captured_headers["Referer"] = h_val
+                elif low == "origin" and h_val:
+                    captured_headers["Origin"] = h_val
+                elif low == "user-agent" and h_val:
+                    captured_headers["User-Agent"] = h_val
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-extensions",
+                    "--mute-audio",
+                    "--renderer-process-limit=1",
+                    "--js-flags=--max-old-space-size=256",
+                ],
+            )
+            try:
+                context = browser.new_context(
+                    user_agent=base_headers.get("User-Agent"),
+                    viewport={"width": 1280, "height": 720},
+                )
+                page = context.new_page()
+
+                def on_request(request) -> None:
+                    req_url = request.url
+                    if ".m3u8" in req_url.lower():
+                        record_candidate(req_url, request.headers)
+
+                def on_response(response) -> None:
+                    resp_url = response.url
+                    ctype = (response.headers.get("content-type") or "").lower()
+                    if ".m3u8" in resp_url.lower() or "mpegurl" in ctype:
+                        record_candidate(resp_url, response.request.headers)
+
+                page.on("request", on_request)
+                page.on("response", on_response)
+
+                page.goto(page_url, wait_until="domcontentloaded", timeout=20000)
+
+                # Trigger playback on any <video> elements so lazy-loaded players request their .m3u8
+                try:
+                    page.evaluate(
+                        """() => {
+                            document.querySelectorAll('video').forEach(v => {
+                                v.muted = true;
+                                v.play().catch(() => {});
+                            });
+                        }"""
+                    )
+                except Exception:
+                    pass
+
+                # Poll briefly (up to 7s) and exit immediately once a manifest is intercepted
+                for _ in range(14):
+                    if captured_urls:
+                        break
+                    page.wait_for_timeout(500)
+            finally:
+                browser.close()
+    except Exception as e:
+        logger.warning(f"Headless browser sniff failed for {page_url}: {e}")
+        return None, captured_headers
+
+    if not captured_urls:
+        return None, captured_headers
+
+    parsed_page = urlparse(page_url)
+    captured_headers.setdefault("Referer", page_url)
+    captured_headers.setdefault("Origin", f"{parsed_page.scheme}://{parsed_page.netloc}")
+
+    for preferred in ("master.m3u8", "playlist.m3u8", "index.m3u8"):
+        for u in captured_urls:
+            if preferred in u.lower():
+                return u, captured_headers
+
+    return captured_urls[0], captured_headers
+
+
 def download_hls_sync(
     url: str,
     headers: Dict[str, str],
@@ -207,8 +365,8 @@ def download_hls_sync(
     progress_callback=None,
 ) -> List[Path]:
     """
-    Downloads an HLS (.m3u8) stream using multi-threaded yt-dlp with direct FFmpeg fallback,
-    remuxes into MP4, and splits if larger than Telegram's bot upload limit.
+    Downloads an HLS (.m3u8) stream using multi-threaded yt-dlp with automatic webpage
+    .m3u8 sniffing and direct FFmpeg fallback, then remuxes into MP4.
     """
     last_update = [0.0]
 
@@ -225,38 +383,74 @@ def download_hls_sync(
                 if pct_str:
                     progress_callback(f"⚡ Downloading stream... **{pct_str}** ({speed_str})")
 
-    ydl_opts = {
-        "format": "bestvideo+bestaudio/best",
-        "merge_output_format": "mp4",
-        "outtmpl": str(work_dir / "stream.%(ext)s"),
-        "ffmpeg_location": FFMPEG_PATH,
-        "concurrent_fragment_downloads": 8,
-        "retries": 5,
-        "fragment_retries": 5,
-        "nopart": True,
-        "quiet": True,
-        "no_warnings": True,
-        "http_headers": headers,
-        "progress_hooks": [hook],
-    }
+    def build_ydl_opts(req_headers: Dict[str, str]) -> Dict[str, Any]:
+        return {
+            "format": "bestvideo+bestaudio/best",
+            "merge_output_format": "mp4",
+            "outtmpl": str(work_dir / "stream.%(ext)s"),
+            "ffmpeg_location": FFMPEG_PATH,
+            "concurrent_fragment_downloads": 8,
+            "retries": 5,
+            "fragment_retries": 5,
+            "nopart": True,
+            "quiet": True,
+            "no_warnings": True,
+            "http_headers": req_headers,
+            "progress_hooks": [hook],
+        }
 
+    target_url = url
+    is_direct_hls = ".m3u8" in target_url.lower()
     downloaded_file: Optional[Path] = None
 
+    # Step 1: Try yt-dlp directly (handles .m3u8 links and supported sites)
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+        with yt_dlp.YoutubeDL(build_ydl_opts(headers)) as ydl:
+            ydl.download([target_url])
 
         candidates = [
             f for f in work_dir.iterdir()
             if f.is_file() and f.stem == "stream" and f.stat().st_size > 0
         ]
-        if candidates:
-            downloaded_file = candidates[0]
-    except Exception as ydl_err:
-        logger.warning(f"yt-dlp failed ({ydl_err}), falling back to raw FFmpeg stream copy...")
+    # Step 2: If a webpage URL was sent, scan HTML/JSON first, then headless browser network traffic
+    if downloaded_file is None and not is_direct_hls:
+        if progress_callback:
+            progress_callback("🔎 Detecting `.m3u8` stream from webpage...")
+        sniffed_url = sniff_m3u8_from_page(url, headers)
 
-    # Fallback: Direct FFmpeg HLS remuxing for raw/unlisted .m3u8 links
+        if not sniffed_url and PLAYWRIGHT_AVAILABLE:
+            if progress_callback:
+                progress_callback("🌐 Rendering page in headless browser to catch `.m3u8`...")
+            sniffed_url, headers = sniff_m3u8_with_browser(url, headers)
+
+        if sniffed_url:
+            logger.info("Detected .m3u8 stream URL from webpage.")
+            target_url = sniffed_url
+            is_direct_hls = True
+            parsed_page = urlparse(url)
+            headers.setdefault("Referer", url)
+            headers.setdefault("Origin", f"{parsed_page.scheme}://{parsed_page.netloc}")
+
+            try:
+                with yt_dlp.YoutubeDL(build_ydl_opts(headers)) as ydl:
+                    ydl.download([target_url])
+
+                candidates = [
+                    f for f in work_dir.iterdir()
+                    if f.is_file() and f.stem == "stream" and f.stat().st_size > 0
+                ]
+                if candidates:
+                    downloaded_file = candidates[0]
+            except Exception as sniff_ydl_err:
+                logger.warning(f"yt-dlp failed on detected .m3u8 ({sniff_ydl_err}), trying FFmpeg...")
+
+    # Step 3: Direct FFmpeg HLS remuxing fallback
     if downloaded_file is None:
+        if not is_direct_hls:
+            raise RuntimeError(
+                "Could not detect a public `.m3u8` stream on that page (it may require login, geo-access, or DRM protection)."
+            )
+
         if progress_callback:
             progress_callback("⚡ Remuxing raw HLS stream via FFmpeg...")
 
@@ -268,7 +462,7 @@ def download_hls_sync(
             "-headers",
             header_lines,
             "-i",
-            url,
+            target_url,
             "-c",
             "copy",
             "-bsf:a",
@@ -320,13 +514,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Reports FFmpeg binary path and concurrency availability."""
+    """Reports FFmpeg binary path, browser sniffer, and concurrency availability."""
     if not update.message:
         return
     ffmpeg_ok = bool(FFMPEG_PATH and Path(FFMPEG_PATH).exists())
     await update.message.reply_text(
         f"HLS Engine Status:\n"
         f"- FFmpeg Ready: {'Yes ✅' if ffmpeg_ok else 'No ❌'}\n"
+        f"- Auto .m3u8 Browser Detector: {'Yes ✅' if PLAYWRIGHT_AVAILABLE else 'No ❌'}\n"
         f"- Max Part Size: {MAX_UPLOAD_MB} MB\n"
         f"- Worker Slots: {MAX_CONCURRENT_JOBS}"
     )
